@@ -97,82 +97,254 @@ class TruenthStrategy extends OpauthStrategy
     }
 
     /**
-     * Internal callback, after OAuth
+     * Session key for authorization-code fingerprints (never stores raw codes).
+     */
+    const CODE_SEEN_SESSION_KEY = 'OAUTH_AUTH_CODE_SEEN';
+
+    /**
+     * Internal callback, after OAuth.
+     *
+     * Tracks exchanged code fingerprints so a browser refresh/back on ?code=
+     * does not re-POST a one-time authorization code (invalid_grant). Uses
+     * ignore_errors so 4xx token responses are handled explicitly instead of
+     * the blind serverPostHandler redirect.
      */
     public function oauth2callback(): void
     {
-        // CakeLog::write(LOG_DEBUG, __CLASS__ . '.' . __FUNCTION__ . '(), just entered');
-        if (array_key_exists('code', $_GET) && !empty($_GET['code'])) {
-            $code = $_GET['code'];
-            $url = $this->strategy['access_token_url'];
-            $params = [
-                'code' => $code,
-                'client_id' => $this->strategy['client_id'],
-                'client_secret' => $this->strategy['client_secret'],
-                'redirect_uri' => $this->strategy['redirect_uri'],
-                'grant_type' => 'authorization_code'
-            ];
-
-            set_error_handler([$this, "serverPostHandler"], E_WARNING);
-            $response = $this->serverPost($url, $params, [], $headers);
-            restore_error_handler();
-            //CakeLog::write(LOG_DEBUG, __CLASS__ . '.' . __FUNCTION__ . '(), response serverPost:' . print_r($response, true));
-
-            $results = json_decode($response);
-
-            //CakeLog::write(LOG_DEBUG, __CLASS__ . '.' . __FUNCTION__ . '(), results from json_decode(response):' . print_r($results, true));
-
-            if (!empty($results) && !empty($results->access_token)) {
-                //CakeLog::write(LOG_DEBUG, __CLASS__ . '.' . __FUNCTION__ . '(), !empty($results) && !empty($results->access_token)');
-                CakeSession::write('OPAUTH_ACCESS_TOKEN', $results->access_token);
-                $userinfo = $this->userinfo($results->access_token);
-                //CakeLog::write(LOG_DEBUG, __CLASS__ . '.' . __FUNCTION__ . '(), userinfo:' . print_r($userinfo, true));
-
-                $this->auth = [
-                    'uid' => $userinfo['id'],
-                    'info' => [],
-                    'credentials' => [
-                        'token' => $results->access_token,
-                        'expires' => date('c', time() + $results->expires_in)
-                    ],
-                    'raw' => $userinfo
-                ];
-
-                if (!empty($results->refresh_token)) {
-                    $this->auth['credentials']['refresh_token'] = $results->refresh_token;
-                }
-
-                $this->callback();
-            } else {
-                $error = [
-                    'code' => 'access_token_error',
-                    'message' => 'Failed when attempting to obtain access token',
-                    'raw' => [
-                        'response' => $response,
-                        'headers' => $headers
-                    ]
-                ];
-
-                $this->errorCallback($error);
-            }
-        } else {
-            $error = [
+        if (!array_key_exists('code', $_GET) || empty($_GET['code'])) {
+            $this->errorCallback([
                 'code' => 'oauth2callback_error',
                 'raw' => $_GET
+            ]);
+            return;
+        }
+
+        $code = $_GET['code'];
+        $codeFp = $this->codeFingerprint($code);
+        $prior = $this->rememberCodeSighting($codeFp);
+
+        CakeLog::write(
+            LOG_DEBUG,
+            __CLASS__ . '.oauth2callback(); callback_enter ' .
+            'code_fp=' . $codeFp .
+            ' sighting=' . $prior['count'] .
+            ' previously_exchanged=' . ($prior['exchanged'] ? '1' : '0')
+        );
+
+        // Idempotent replay: never re-POST a code that already succeeded.
+        if (!empty($prior['exchanged'])) {
+            if (CakeSession::check('OPAUTH_ACCESS_TOKEN')) {
+                CakeLog::write(
+                    LOG_WARNING,
+                    __CLASS__ . '.oauth2callback(); code_replay_ignored ' .
+                    'code_fp=' . $codeFp .
+                    ' sighting=' . $prior['count'] .
+                    ' reason=already_exchanged_with_token'
+                );
+                self::redirect(Router::url('/', true));
+                return;
+            }
+
+            CakeLog::write(
+                LOG_WARNING,
+                __CLASS__ . '.oauth2callback(); code_replay_ignored ' .
+                'code_fp=' . $codeFp .
+                ' sighting=' . $prior['count'] .
+                ' reason=already_exchanged_without_token'
+            );
+            self::redirect(Router::url('/', true));
+            return;
+        }
+
+        if ($prior['count'] > 1) {
+            CakeLog::write(
+                LOG_WARNING,
+                __CLASS__ . '.oauth2callback(); code_replay_suspected ' .
+                'code_fp=' . $codeFp .
+                ' sighting=' . $prior['count'] .
+                ' previously_exchanged=0' .
+                ' first_seen_at=' . $prior['first_seen_at']
+            );
+        }
+
+        $url = $this->strategy['access_token_url'];
+        $params = [
+            'code' => $code,
+            'client_id' => $this->strategy['client_id'],
+            'client_secret' => $this->strategy['client_secret'],
+            'redirect_uri' => $this->strategy['redirect_uri'],
+            'grant_type' => 'authorization_code'
+        ];
+
+        $headers = null;
+        // ignore_errors: return 4xx body instead of raising a warning that
+        // serverPostHandler would catch and redirect before we can log oauth_error.
+        $options = ['http' => ['ignore_errors' => true]];
+        set_error_handler([$this, 'serverPostHandler'], E_WARNING);
+        try {
+            $response = $this->serverPost($url, $params, $options, $headers);
+        } finally {
+            restore_error_handler();
+        }
+
+        $httpStatus = $this->httpStatusFromHeaders($headers);
+        $results = json_decode($response);
+        $oauthError = (!empty($results) && !empty($results->error)) ? $results->error : null;
+        $oauthErrorDescription = (!empty($results) && !empty($results->error_description))
+            ? $this->sanitizeErrorDescription($results->error_description)
+            : null;
+
+        if (!empty($results) && !empty($results->access_token)) {
+            $this->markCodeExchanged($codeFp);
+            CakeLog::write(
+                LOG_DEBUG,
+                __CLASS__ . '.oauth2callback(); token_exchange_ok ' .
+                'code_fp=' . $codeFp .
+                ' http_status=' . ($httpStatus !== null ? $httpStatus : 'unknown') .
+                ' expires_in=' . (isset($results->expires_in) ? $results->expires_in : 'n/a') .
+                ' has_refresh_token=' . (!empty($results->refresh_token) ? '1' : '0')
+            );
+
+            CakeSession::write('OPAUTH_ACCESS_TOKEN', $results->access_token);
+            $userinfo = $this->userinfo($results->access_token);
+
+            $this->auth = [
+                'uid' => $userinfo['id'],
+                'info' => [],
+                'credentials' => [
+                    'token' => $results->access_token,
+                    'expires' => date('c', time() + $results->expires_in)
+                ],
+                'raw' => $userinfo
             ];
 
-            $this->errorCallback($error);
+            if (!empty($results->refresh_token)) {
+                $this->auth['credentials']['refresh_token'] = $results->refresh_token;
+            }
+
+            // With callback_transport=session this 302s to /auth/callback,
+            // leaving the browser off the ?code= URL.
+            $this->callback();
+            return;
         }
-        //CakeLog::write(LOG_DEBUG, __CLASS__ . '.' . __FUNCTION__ . '(), done');
+
+        CakeLog::write(
+            LOG_WARNING,
+            __CLASS__ . '.oauth2callback(); token_exchange_fail ' .
+            'code_fp=' . $codeFp .
+            ' http_status=' . ($httpStatus !== null ? $httpStatus : 'unknown') .
+            ' oauth_error=' . ($oauthError !== null ? $oauthError : 'n/a') .
+            ' oauth_error_description=' . ($oauthErrorDescription !== null ? $oauthErrorDescription : 'n/a') .
+            ' previously_exchanged=' . ($prior['exchanged'] ? '1' : '0') .
+            ' sighting=' . $prior['count']
+        );
+
+        // Bounce to / so the app can start a fresh authorize flow.
+        if ($httpStatus !== null && $httpStatus >= 400) {
+            self::redirect(Router::url('/', true));
+            return;
+        }
+
+        $this->errorCallback([
+            'code' => 'access_token_error',
+            'message' => 'Failed when attempting to obtain access token',
+            'raw' => [
+                'response' => $response,
+                'headers' => $headers
+            ]
+        ]);
     }
 
     /**
-     * Handler to catch warning generated during a logout edge case, and avoid redirection to cPRO login page (vs portal's) https://www.pivotaltracker.com/story/show/103820322
+     * Fallback for unexpected file_get_contents warnings (non-ignore_errors paths).
+     * Prefer ignore_errors + explicit invalid_grant handling in oauth2callback().
+     * https://www.pivotaltracker.com/story/show/103820322
      */
     public function serverPostHandler(int $errno, string $errstr, string $errfile, int $errline): void
     {
-        CakeLog::write(LOG_DEBUG, __CLASS__ . '.' . __FUNCTION__ . "(); errstr:$errstr, redirecting to " . Router::url("/", true));
-        self::redirect(Router::url("/", true));
+        CakeLog::write(
+            LOG_DEBUG,
+            __CLASS__ . '.serverPostHandler(); transport_warning ' .
+            'errstr=' . $errstr .
+            ' redirecting_to=' . Router::url('/', true)
+        );
+        self::redirect(Router::url('/', true));
+    }
+
+    /**
+     * @param string $code
+     * @return string
+     */
+    private function codeFingerprint(string $code): string
+    {
+        return substr(hash('sha256', $code), 0, 16);
+    }
+
+    /**
+     * Record a callback sighting for this code fingerprint in session.
+     *
+     * @return array{count:int,first_seen_at:string,exchanged:bool}
+     */
+    private function rememberCodeSighting(string $codeFp): array
+    {
+        $seen = CakeSession::read(self::CODE_SEEN_SESSION_KEY);
+        if (!is_array($seen)) {
+            $seen = [];
+        }
+
+        if (!isset($seen[$codeFp])) {
+            $seen[$codeFp] = [
+                'count' => 0,
+                'first_seen_at' => date('c'),
+                'exchanged' => false
+            ];
+        }
+
+        $seen[$codeFp]['count']++;
+        CakeSession::write(self::CODE_SEEN_SESSION_KEY, $seen);
+
+        return $seen[$codeFp];
+    }
+
+    private function markCodeExchanged(string $codeFp): void
+    {
+        $seen = CakeSession::read(self::CODE_SEEN_SESSION_KEY);
+        if (!is_array($seen)) {
+            $seen = [];
+        }
+        if (!isset($seen[$codeFp])) {
+            $seen[$codeFp] = [
+                'count' => 1,
+                'first_seen_at' => date('c'),
+                'exchanged' => false
+            ];
+        }
+        $seen[$codeFp]['exchanged'] = true;
+        CakeSession::write(self::CODE_SEEN_SESSION_KEY, $seen);
+    }
+
+    /**
+     * @param string|null $headers
+     * @return int|null
+     */
+    private function httpStatusFromHeaders($headers): ?int
+    {
+        if (empty($headers) || !is_string($headers)) {
+            return null;
+        }
+        if (preg_match('#^HTTP/\S+\s+(\d+)#m', $headers, $matches)) {
+            return (int)$matches[1];
+        }
+        return null;
+    }
+
+    private function sanitizeErrorDescription(string $description): string
+    {
+        $description = preg_replace('/\s+/', ' ', $description);
+        if (strlen($description) > 200) {
+            $description = substr($description, 0, 200) . '…';
+        }
+        return $description;
     }
 
     /**

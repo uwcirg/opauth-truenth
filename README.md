@@ -47,6 +47,24 @@ Required parameters:
 Optional parameters:
 `scope`, `state`
 
+Callback transport (same-host apps)
+-----------------------------------
+Opauth ships the auth response via `callback_transport` (`session`, `post`, or
+`get`). cakephp-opauth currently defaults to `post`, which leaves the browser
+on the `oauth2callback?code=…` URL (client-side form post). A refresh or back
+navigation can then replay the one-time authorization code.
+
+For same-host apps (typical Cake intervention where Opauth callback and the
+app share an origin), prefer session transport so success **302**s to
+`/auth/callback` and leaves `?code=` out of the address bar/history:
+
+```php
+<?php
+Configure::write('Opauth.callback_transport', 'session');
+```
+
+Cross-domain callback URLs may still need `post`.
+
 License
 ---------
 Opauth-Truenth is MIT Licensed  
