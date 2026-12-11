@@ -48,8 +48,6 @@ class TruenthStrategy extends OpauthStrategy
      */
     public function request(): void
     {
-        //CakeLog::write(LOG_DEBUG, __CLASS__ . '.' . __FUNCTION__ . '(), just entered');
-
         $url = $this->strategy['authorize_url'];
         $params = [
             'client_id' => $this->strategy['client_id'],
@@ -58,7 +56,6 @@ class TruenthStrategy extends OpauthStrategy
             'response_type' => 'code',
             'scope' => $this->strategy['scope']
         ];
-        //CakeLog::write(LOG_DEBUG, __CLASS__ . '.' . __FUNCTION__ . '(); url: ' . $url . '; params for strategy: ' . print_r($params, true));
 
         foreach ($this->optionals as $key) {
             if (!empty($this->strategy[$key])) {
@@ -66,8 +63,15 @@ class TruenthStrategy extends OpauthStrategy
             }
         }
 
+        CakeLog::write(
+            LOG_DEBUG,
+            __CLASS__ . '.request(); fresh_oauth_authorize ' .
+            'authorize_host=' . self::urlHost($url) .
+            ' redirect_uri=' . $this->strategy['redirect_uri'] .
+            ' session_fp=' . self::sessionFingerprint()
+        );
+
         $this->clientGet($url, $params);
-        //CakeLog::write(LOG_DEBUG, __CLASS__ . '.' . __FUNCTION__ . '(), done');
     }
 
     /**
@@ -102,6 +106,16 @@ class TruenthStrategy extends OpauthStrategy
     const CODE_SEEN_SESSION_KEY = 'OAUTH_AUTH_CODE_SEEN';
 
     /**
+     * Session key for a useful Auth.redirect stashed before fresh-OAuth recovery.
+     */
+    const INTENDED_REDIRECT_SESSION_KEY = 'OAUTH_INTENDED_REDIRECT';
+
+    /**
+     * Max authorization-code fingerprints retained in session.
+     */
+    const MAX_TRACKED_CODES = 10;
+
+    /**
      * Internal callback, after OAuth.
      *
      * Tracks exchanged code fingerprints so a browser refresh/back on ?code=
@@ -111,7 +125,13 @@ class TruenthStrategy extends OpauthStrategy
      */
     public function oauth2callback(): void
     {
-        if (!array_key_exists('code', $_GET) || empty($_GET['code'])) {
+        if (empty($_GET['code'])) {
+            CakeLog::write(
+                LOG_DEBUG,
+                __CLASS__ . '.oauth2callback(); oauth2callback_error missing code ' .
+                'query_keys=' . implode(',', array_keys($_GET)) .
+                ' session_fp=' . self::sessionFingerprint()
+            );
             $this->errorCallback([
                 'code' => 'oauth2callback_error',
                 'raw' => $_GET
@@ -120,39 +140,34 @@ class TruenthStrategy extends OpauthStrategy
         }
 
         $code = $_GET['code'];
-        $codeFp = $this->codeFingerprint($code);
-        $prior = $this->rememberCodeSighting($codeFp);
+        $codeFp = substr(hash('sha256', $code), 0, 16);
+        $prior = $this->updateCodeSighting($codeFp, true);
 
         CakeLog::write(
             LOG_DEBUG,
             __CLASS__ . '.oauth2callback(); callback_enter ' .
             'code_fp=' . $codeFp .
             ' sighting=' . $prior['count'] .
-            ' previously_exchanged=' . ($prior['exchanged'] ? '1' : '0')
+            ' previously_exchanged=' . ($prior['exchanged'] ? '1' : '0') .
+            ' referer=' . self::safeReferer() .
+            ' session_fp=' . self::sessionFingerprint()
         );
 
-        // Idempotent replay: never re-POST a code that already succeeded.
-        if (!empty($prior['exchanged'])) {
-            if (CakeSession::check('OPAUTH_ACCESS_TOKEN')) {
-                CakeLog::write(
-                    LOG_WARNING,
-                    __CLASS__ . '.oauth2callback(); code_replay_ignored ' .
-                    'code_fp=' . $codeFp .
-                    ' sighting=' . $prior['count'] .
-                    ' reason=already_exchanged_with_token'
-                );
-                self::redirect(Router::url('/', true));
-                return;
-            }
-
+        // The portal deletes the grant on first exchange; never re-POST it.
+        if ($prior['exchanged']) {
+            $hasToken = CakeSession::check('OPAUTH_ACCESS_TOKEN');
             CakeLog::write(
                 LOG_WARNING,
                 __CLASS__ . '.oauth2callback(); code_replay_ignored ' .
                 'code_fp=' . $codeFp .
                 ' sighting=' . $prior['count'] .
-                ' reason=already_exchanged_without_token'
+                ' reason=' . ($hasToken ? 'already_exchanged_with_token' : 'already_exchanged_without_token')
             );
-            self::redirect(Router::url('/', true));
+            if ($hasToken) {
+                $this->redirectToAppDestination();
+            } else {
+                $this->redirectForFreshOAuthRecovery();
+            }
             return;
         }
 
@@ -162,7 +177,6 @@ class TruenthStrategy extends OpauthStrategy
                 __CLASS__ . '.oauth2callback(); code_replay_suspected ' .
                 'code_fp=' . $codeFp .
                 ' sighting=' . $prior['count'] .
-                ' previously_exchanged=0' .
                 ' first_seen_at=' . $prior['first_seen_at']
             );
         }
@@ -176,9 +190,17 @@ class TruenthStrategy extends OpauthStrategy
             'grant_type' => 'authorization_code'
         ];
 
+        CakeLog::write(
+            LOG_DEBUG,
+            __CLASS__ . '.oauth2callback(); token_exchange_attempt ' .
+            'code_fp=' . $codeFp .
+            ' token_host=' . self::urlHost($url) .
+            ' redirect_uri=' . $this->strategy['redirect_uri']
+        );
+
         $headers = null;
-        // ignore_errors: return 4xx body instead of raising a warning that
-        // serverPostHandler would catch and redirect before we can log oauth_error.
+        // ignore_errors returns the 4xx body instead of raising a warning that
+        // serverPostHandler would turn into a redirect before we can log it.
         $options = ['http' => ['ignore_errors' => true]];
         set_error_handler([$this, 'serverPostHandler'], E_WARNING);
         try {
@@ -187,15 +209,11 @@ class TruenthStrategy extends OpauthStrategy
             restore_error_handler();
         }
 
-        $httpStatus = $this->httpStatusFromHeaders($headers);
+        $httpStatus = self::httpStatusFromHeaders($headers);
         $results = json_decode($response);
-        $oauthError = (!empty($results) && !empty($results->error)) ? $results->error : null;
-        $oauthErrorDescription = (!empty($results) && !empty($results->error_description))
-            ? $this->sanitizeErrorDescription($results->error_description)
-            : null;
 
-        if (!empty($results) && !empty($results->access_token)) {
-            $this->markCodeExchanged($codeFp);
+        if (!empty($results->access_token)) {
+            $this->updateCodeSighting($codeFp, false, true);
             CakeLog::write(
                 LOG_DEBUG,
                 __CLASS__ . '.oauth2callback(); token_exchange_ok ' .
@@ -207,6 +225,9 @@ class TruenthStrategy extends OpauthStrategy
 
             CakeSession::write('OPAUTH_ACCESS_TOKEN', $results->access_token);
             $userinfo = $this->userinfo($results->access_token);
+            if (empty($userinfo)) {
+                return;
+            }
 
             $this->auth = [
                 'uid' => $userinfo['id'],
@@ -222,8 +243,10 @@ class TruenthStrategy extends OpauthStrategy
                 $this->auth['credentials']['refresh_token'] = $results->refresh_token;
             }
 
-            // With callback_transport=session this 302s to /auth/callback,
-            // leaving the browser off the ?code= URL.
+            // Opauth::run() persists the strategy only after callAction()
+            // returns, but session transport redirects and exits inside
+            // callback(), so persist it here first.
+            CakeSession::write('STRATEGY_PERSISTED', serialize($this));
             $this->callback();
             return;
         }
@@ -233,15 +256,16 @@ class TruenthStrategy extends OpauthStrategy
             __CLASS__ . '.oauth2callback(); token_exchange_fail ' .
             'code_fp=' . $codeFp .
             ' http_status=' . ($httpStatus !== null ? $httpStatus : 'unknown') .
-            ' oauth_error=' . ($oauthError !== null ? $oauthError : 'n/a') .
-            ' oauth_error_description=' . ($oauthErrorDescription !== null ? $oauthErrorDescription : 'n/a') .
-            ' previously_exchanged=' . ($prior['exchanged'] ? '1' : '0') .
+            ' oauth_error=' . (!empty($results->error) ? $results->error : 'n/a') .
+            ' oauth_error_description=' . (!empty($results->error_description)
+                ? self::sanitizeErrorDescription($results->error_description)
+                : 'n/a') .
             ' sighting=' . $prior['count']
         );
 
-        // Bounce to / so the app can start a fresh authorize flow.
+        // Bounce to / so AUTOLOGIN can start a fresh flow; stash deep-link first.
         if ($httpStatus !== null && $httpStatus >= 400) {
-            self::redirect(Router::url('/', true));
+            $this->redirectForFreshOAuthRecovery();
             return;
         }
 
@@ -256,8 +280,8 @@ class TruenthStrategy extends OpauthStrategy
     }
 
     /**
-     * Fallback for unexpected file_get_contents warnings (non-ignore_errors paths).
-     * Prefer ignore_errors + explicit invalid_grant handling in oauth2callback().
+     * Transport-level warnings (DNS, connection refused, TLS); HTTP error
+     * statuses are returned as bodies thanks to ignore_errors.
      * https://www.pivotaltracker.com/story/show/103820322
      */
     public function serverPostHandler(int $errno, string $errstr, string $errfile, int $errline): void
@@ -266,32 +290,119 @@ class TruenthStrategy extends OpauthStrategy
             LOG_DEBUG,
             __CLASS__ . '.serverPostHandler(); transport_warning ' .
             'errstr=' . $errstr .
-            ' redirecting_to=' . Router::url('/', true)
+            ' redirecting_to=' . Router::url('/', true) .
+            ' session_fp=' . self::sessionFingerprint()
         );
+        $this->redirectForFreshOAuthRecovery();
+    }
+
+    /**
+     * If $redirect is not a useful destination, replace it (and Auth.redirect)
+     * with the deep-link stashed before fresh-OAuth recovery. Consumes the stash.
+     *
+     * @param string|null $redirect current Auth.redirect
+     * @return string|null
+     */
+    public static function restoreIntendedRedirect($redirect)
+    {
+        $intended = CakeSession::read(self::INTENDED_REDIRECT_SESSION_KEY);
+        if (empty($intended)) {
+            return $redirect;
+        }
+        CakeSession::delete(self::INTENDED_REDIRECT_SESSION_KEY);
+
+        if (!self::isUselessRedirect($redirect)) {
+            return $redirect;
+        }
+        CakeSession::write('Auth.redirect', $intended);
+        CakeLog::write(
+            LOG_DEBUG,
+            __CLASS__ . '.restoreIntendedRedirect(); restored Auth.redirect=' . $intended
+        );
+        return $intended;
+    }
+
+    /**
+     * Referer as host + path; the query string may contain authorization codes.
+     *
+     * @return string
+     */
+    public static function safeReferer()
+    {
+        if (empty($_SERVER['HTTP_REFERER'])) {
+            return 'none';
+        }
+        $parts = parse_url($_SERVER['HTTP_REFERER']);
+        if ($parts === false) {
+            return 'unparseable';
+        }
+        return (isset($parts['host']) ? $parts['host'] : '') .
+            (isset($parts['path']) ? $parts['path'] : '');
+    }
+
+    /**
+     * Soft recovery when an already-exchanged code is replayed but token remains.
+     */
+    private function redirectToAppDestination(): void
+    {
+        $dest = CakeSession::read('Auth.redirect');
+        if (self::isUselessRedirect($dest)) {
+            $stashed = CakeSession::read(self::INTENDED_REDIRECT_SESSION_KEY);
+            $dest = self::isUselessRedirect($stashed) ? Router::url('/', true) : $stashed;
+        }
+        CakeLog::write(
+            LOG_DEBUG,
+            __CLASS__ . '.redirectToAppDestination(); dest=' . $dest
+        );
+        self::redirect($dest);
+    }
+
+    /**
+     * Start a fresh OAuth flow via /, preserving a useful Auth.redirect first.
+     */
+    private function redirectForFreshOAuthRecovery(): void
+    {
+        $redirect = CakeSession::read('Auth.redirect');
+        if (!self::isUselessRedirect($redirect)) {
+            CakeSession::write(self::INTENDED_REDIRECT_SESSION_KEY, $redirect);
+            CakeLog::write(
+                LOG_DEBUG,
+                __CLASS__ . '.redirectForFreshOAuthRecovery(); stashed=' . $redirect
+            );
+        }
         self::redirect(Router::url('/', true));
     }
 
     /**
-     * @param string $code
-     * @return string
+     * @param mixed $redirect
+     * @return bool
      */
-    private function codeFingerprint(string $code): string
+    private static function isUselessRedirect($redirect): bool
     {
-        return substr(hash('sha256', $code), 0, 16);
+        if (empty($redirect)) {
+            return true;
+        }
+        $path = parse_url((string)$redirect, PHP_URL_PATH);
+        if (empty($path) || $path === '/') {
+            return true;
+        }
+        return strpos($path, '/auth/') === 0 || strpos($path, '/users/login') === 0;
     }
 
     /**
-     * Record a callback sighting for this code fingerprint in session.
+     * Track callback sightings per code fingerprint in session.
      *
-     * @return array{count:int,first_seen_at:string,exchanged:bool}
+     * @param string $codeFp
+     * @param bool $countSighting increment the sighting count
+     * @param bool $exchanged mark the code as successfully exchanged
+     * @return array{count:int,first_seen_at:string,exchanged:bool} state after update
      */
-    private function rememberCodeSighting(string $codeFp): array
+    private function updateCodeSighting(string $codeFp, bool $countSighting, bool $exchanged = false): array
     {
         $seen = CakeSession::read(self::CODE_SEEN_SESSION_KEY);
         if (!is_array($seen)) {
             $seen = [];
         }
-
         if (!isset($seen[$codeFp])) {
             $seen[$codeFp] = [
                 'count' => 0,
@@ -299,48 +410,60 @@ class TruenthStrategy extends OpauthStrategy
                 'exchanged' => false
             ];
         }
-
-        $seen[$codeFp]['count']++;
-        CakeSession::write(self::CODE_SEEN_SESSION_KEY, $seen);
-
-        return $seen[$codeFp];
-    }
-
-    private function markCodeExchanged(string $codeFp): void
-    {
-        $seen = CakeSession::read(self::CODE_SEEN_SESSION_KEY);
-        if (!is_array($seen)) {
-            $seen = [];
+        if ($countSighting) {
+            $seen[$codeFp]['count']++;
         }
-        if (!isset($seen[$codeFp])) {
-            $seen[$codeFp] = [
-                'count' => 1,
-                'first_seen_at' => date('c'),
-                'exchanged' => false
-            ];
+        if ($exchanged) {
+            $seen[$codeFp]['exchanged'] = true;
         }
-        $seen[$codeFp]['exchanged'] = true;
+        $entry = $seen[$codeFp];
+
+        // Keep the most recently touched codes last so trimming drops the oldest.
+        unset($seen[$codeFp]);
+        $seen[$codeFp] = $entry;
+        $seen = array_slice($seen, -self::MAX_TRACKED_CODES, null, true);
         CakeSession::write(self::CODE_SEEN_SESSION_KEY, $seen);
+        return $entry;
     }
 
     /**
      * @param string|null $headers
      * @return int|null
      */
-    private function httpStatusFromHeaders($headers): ?int
+    private static function httpStatusFromHeaders($headers): ?int
     {
-        if (empty($headers) || !is_string($headers)) {
-            return null;
-        }
-        if (preg_match('#^HTTP/\S+\s+(\d+)#m', $headers, $matches)) {
+        if (is_string($headers) && preg_match('#^HTTP/\S+\s+(\d+)#m', $headers, $matches)) {
             return (int)$matches[1];
         }
         return null;
     }
 
-    private function sanitizeErrorDescription(string $description): string
+    /**
+     * @param string $url
+     * @return string
+     */
+    private static function urlHost(string $url): string
     {
-        $description = preg_replace('/\s+/', ' ', $description);
+        $host = parse_url($url, PHP_URL_HOST);
+        return $host ? $host : 'unknown';
+    }
+
+    /**
+     * @return string
+     */
+    private static function sessionFingerprint(): string
+    {
+        $id = CakeSession::id();
+        return empty($id) ? 'none' : substr(hash('sha256', $id), 0, 12);
+    }
+
+    /**
+     * @param string $description
+     * @return string
+     */
+    private static function sanitizeErrorDescription(string $description): string
+    {
+        $description = preg_replace('/\s+/', ' ', (string)$description);
         if (strlen($description) > 200) {
             $description = substr($description, 0, 200) . '…';
         }
@@ -382,14 +505,14 @@ class TruenthStrategy extends OpauthStrategy
      * @param string $access_token
      * @return array Parsed JSON results
      */
-    private function userinfo(string $access_token): array
+    protected function userinfo(string $access_token): array
     {
-        //CakeLog::write(LOG_DEBUG, __CLASS__ . '.' . __FUNCTION__ . '(), just entered');
+        $headers = null;
         $userinfo = $this->serverGet($this->strategy['base_url'] . 'me', ['access_token' => $access_token], null, $headers); // 'me' from flask; google uses this naming convention, as do others.
         if (!empty($userinfo)) {
             return $this->recursiveGetObjectVars(json_decode($userinfo));
         }
-        
+
         $error = [
             'code' => 'userinfo_error',
             'message' => 'Failed when attempting to query for user information',
@@ -401,7 +524,6 @@ class TruenthStrategy extends OpauthStrategy
 
         $this->errorCallback($error);
         return [];
-        //CakeLog::write(LOG_DEBUG, __CLASS__ . '.' . __FUNCTION__ . '(), done');
     }
 
     /**
